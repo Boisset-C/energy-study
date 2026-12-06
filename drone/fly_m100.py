@@ -45,12 +45,26 @@ USAGE (CoppeliaSim open with drone/scenes/<area>.ttt, simulation stopped)
     python fly_m100.py --area rect --path 1 --no-sim     # maths only, no GUI
     python fly_m100.py --area rect --path 1 --technique racing            # a = 4
     python fly_m100.py --area rect --path 1 --technique racing --accel 3  # spare
+    python fly_m100.py --area rect --path 1 --technique lod
+    python fly_m100.py --area rect --path 1 --technique lod --lod-dist 20  # spare (D28)
 
 TECHNIQUES (build step 7)
     baseline : D9 profile, 2 m/s^2 braking / speeding up / cornering.
     racing   : decision 7.2 C, same route, limits raised to --accel
                (default 4 m/s^2; spares 3 and 5). Mission-level technique
                (Jaiem): changes the trajectory, saves through shorter time.
+    lod      : D19 + decision 7.8 A. Two device levels by distance to the
+               nearest hazard edge (fly-zone border or no-fly zone), measured
+               from the GPS estimate only. Near (< --lod-dist, default
+               12.5 m) = baseline devices; far = 2 Guidance sensors +
+               Manifold at idle. Predictive wake: near if the GPS position
+               OR the GPS position 0.5 s ahead (GPS speed x 0.5 s) is within
+               the distance, so sensors are fully on before 12.5 m.
+               Decision 7.9 B: GPS margin --lod-margin (default 2.5 m), so
+               sensors go low only at >= 15 m by GPS.
+               Takeoff, hover and landing always near. System-level technique
+               (Jaiem): same trajectory as baseline (2 m/s^2).
+               Guidance per-sensor power-off is a FLAGGED assumption (D19).
     Energy now includes the thrust factor (energy_m100.py, decision 7.3 C):
     the drone's true horizontal acceleration is passed in every step, so
     braking, speeding up and cornering cost extra thrust, baseline included.
@@ -72,6 +86,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from energy_m100 import M100, EnergyModel, State  # noqa: E402
+# Same hazard geometry as the quality scoring (step 6), so LOD and the
+# clearance metric measure "edge" identically.
+from metrics_m100 import read_xy, signed_clearance  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +163,16 @@ GPS_SIGMA_Z_M = 0.5 / 1.96
 # --- Devices in the baseline (all on, D26) ----------------------------------
 BASELINE_DEVICES = dict(guidance_on=5, camera_awake=True, lod_far=False)
 
+# --- LOD (D19, decision 7.8 A) ----------------------------------------------
+LOD_DIST_M = 12.5            # near if within this of a hazard edge (D19)
+LOD_LOOKAHEAD_S = 0.5        # wake delay assumed in D19 -> predict this far ahead
+# Decision 7.9 B: GPS margin. Sensors go low only if GPS says >= LOD_DIST_M +
+# margin, so the TRUE distance stays >= LOD_DIST_M while GPS error is within
+# DJI's 95% bound (+/-2.5 m, same source as GPS_SIGMA_M). Margin 0 = first
+# LOD run (true closest 11.41 m, check FAIL).
+LOD_GPS_MARGIN_M = 2.5
+LOD_FAR_DEVICES = dict(guidance_on=2, camera_awake=True, lod_far=True)
+
 # --- Visual only --------------------------------------------------------------
 QUAD_VIS_Z_OFFSET_M = 0.3   # model origin sits 0.3 m above its feet (step 4)
 
@@ -166,6 +193,19 @@ def wrap_pi(a):
 
 def clamp(x, lo, hi):
     return max(lo, min(hi, x))
+
+
+def read_hazards(paths_dir, area):
+    """Fly-zone polygon and no-fly-zone polygons (step 3 files)."""
+    fn = os.path.join(paths_dir, f"{area}_fly_zone.csv")
+    if not os.path.exists(fn):
+        sys.exit(f"Fly-zone file not found: {fn}")
+    field = read_xy(fn)
+    nfzs, k = [], 0
+    while os.path.exists(os.path.join(paths_dir, f"{area}_nfz_{k}.csv")):
+        nfzs.append(read_xy(os.path.join(paths_dir, f"{area}_nfz_{k}.csv")))
+        k += 1
+    return field, nfzs
 
 
 def read_path(paths_dir, area, n):
@@ -667,7 +707,7 @@ LOG_COLUMNS = [
     "pitch_deg", "roll_deg", "yaw_deg",
     "track_err_gps_m", "track_err_true_m",
     "p_propulsion_w", "p_turns_w", "p_manifold_w", "p_guidance_w", "p_camera_w",
-    "p_total_w", "e_total_wh",
+    "p_total_w", "e_total_wh", "lod_far", "edge_dist_gps_m",
     "caps_tilt", "caps_climb", "caps_descent", "caps_speed", "events",
 ]
 SEGMENTS = ("takeoff", "path", "hover", "landing")
@@ -693,14 +733,23 @@ def fly(args):
     gps = [GpsAxisError(rng, args.gps_sigma), GpsAxisError(rng, args.gps_sigma),
            GpsAxisError(rng, GPS_SIGMA_Z_M)]
 
+    lod_on = args.technique == "lod"
+    field, nfzs = read_hazards(args.paths_dir, area) if lod_on else (None, None)
+    lod = {"far_s": 0.0, "switches": 0, "prev_far": False,
+           "min_true_clear_far": float("inf")}
+
     quad = Quad()
     total = EnergyModel(M100)
     seg_models = {s: EnergyModel(M100) for s in SEGMENTS}
 
     os.makedirs(args.results_dir, exist_ok=True)
     tech_tag = args.technique
-    if args.technique != "baseline" or args.accel != A_LONG_MPS2:
+    if args.technique == "racing" or args.accel != A_LONG_MPS2:
         tech_tag += f"-a{args.accel:g}"          # e.g. racing-a4
+    if lod_on and args.lod_dist != LOD_DIST_M:
+        tech_tag += f"-d{args.lod_dist:g}"       # e.g. lod-d20 (D28 spare)
+    if lod_on and args.lod_margin != LOD_GPS_MARGIN_M:
+        tech_tag += f"-m{args.lod_margin:g}"     # e.g. lod-m0 (no GPS margin)
     tag = f"{area}_path{args.path}_{tech_tag}_seed{args.seed}"
     if args.speed != V_CRUISE_MPS:
         tag += f"_v{args.speed:g}"
@@ -822,7 +871,26 @@ def fly(args):
             speed = math.hypot(quad.vx, quad.vy)
             phase = {"takeoff": "takeoff", "path": "cruise", "hover": "hover",
                      "landing": "landing"}[segment]
-            st = State(phase=phase, speed_mps=speed, accel_mps2=accel, **BASELINE_DEVICES)
+            # --- LOD: choose device level from GPS only (D19, 7.8 A) ---------
+            far, edge_gps = False, float("nan")
+            if lod_on:
+                edge_gps = abs(signed_clearance((gx, gy), field, nfzs))
+                ahead = (gx + gvx * LOD_LOOKAHEAD_S, gy + gvy * LOD_LOOKAHEAD_S)
+                edge_ahead = abs(signed_clearance(ahead, field, nfzs))
+                far_dist = args.lod_dist + args.lod_margin   # 7.9 B
+                far = (segment == "path" and edge_gps >= far_dist
+                       and edge_ahead >= far_dist)
+                if far != lod["prev_far"]:
+                    lod["switches"] += 1
+                    events.append("lod_far" if far else "lod_near")
+                    lod["prev_far"] = far
+                if far:
+                    lod["far_s"] += DT_S
+                    lod["min_true_clear_far"] = min(
+                        lod["min_true_clear_far"],
+                        signed_clearance((quad.x, quad.y), field, nfzs))
+            devices = LOD_FAR_DEVICES if far else BASELINE_DEVICES
+            st = State(phase=phase, speed_mps=speed, accel_mps2=accel, **devices)
             pw = total.step(DT_S, st)
             seg_models[segment].step(DT_S, st)
 
@@ -851,6 +919,7 @@ def fly(args):
                 f"{pw['propulsion']:.2f}", f"{pw['turns']:.2f}", f"{pw['manifold']:.2f}",
                 f"{pw['guidance']:.2f}", f"{pw['camera']:.2f}",
                 f"{sum(pw.values()):.2f}", f"{e_wh:.4f}",
+                int(far), "" if math.isnan(edge_gps) else f"{edge_gps:.3f}",
                 quad.caps["tilt"], quad.caps["climb"], quad.caps["descent"],
                 quad.caps["speed"], ";".join(events),
             ])
@@ -910,6 +979,16 @@ def fly(args):
     checks = [("mission finished (took off, flew, landed)", True),
               (f"landed {land_err:.2f} m from home (<= 2.5 m, GPS limit)", land_err <= 2.5),
               ("no DJI cap hit (tilt, climb, descent, speed)", caps_hit == 0)]
+    if lod_on:
+        path_s = seg_models["path"].sim_time_s
+        mcf = lod["min_true_clear_far"]
+        print(f"LOD (sensors low at >= {args.lod_dist:g} + {args.lod_margin:g} m by GPS): "
+              f"far {lod['far_s']:.1f} s of {path_s:.1f} s path "
+              f"({100 * lod['far_s'] / path_s:.1f}%), {lod['switches']} switches, "
+              f"closest TRUE distance to an edge while far "
+              + ("n/a (never far)" if mcf == float('inf') else f"{mcf:.2f} m"))
+        checks.append((f"LOD early wake: true distance to edge while far >= "
+                       f"{args.lod_dist:g} m", mcf >= args.lod_dist))
     if area == "rect":
         avg = HIS_RECT_FLEET_WH / 3.0
         ratio = path_prop_wh / avg
@@ -940,6 +1019,12 @@ def fly(args):
         "landing_err_m": round(land_err, 3),
         **{f"caps_{k}": v for k, v in quad.caps.items()},
         "yaw_limited_steps": quad.yaw_limited_steps,
+        "lod_dist_m": args.lod_dist if lod_on else "",
+        "lod_margin_m": args.lod_margin if lod_on else "",
+        "lod_far_s": round(lod["far_s"], 2) if lod_on else "",
+        "lod_switches": lod["switches"] if lod_on else "",
+        "lod_min_true_clear_far_m": (round(lod["min_true_clear_far"], 3)
+                                     if lod_on and lod["far_s"] > 0 else ""),
         "log_file": os.path.basename(log_path),
     }
     # If runs.csv was written by an older version (fewer columns), rewrite it
@@ -969,8 +1054,12 @@ def main():
     ap.add_argument("--alt", type=float, default=None, help="override path altitude, m (D11)")
     ap.add_argument("--gps-sigma", type=float, default=GPS_SIGMA_M,
                     help="GPS error spread per axis, m (decision 5.8)")
-    ap.add_argument("--technique", default="baseline", choices=["baseline", "racing"],
-                    help="baseline or racing (more techniques in step 7)")
+    ap.add_argument("--technique", default="baseline", choices=["baseline", "racing", "lod"],
+                    help="baseline, racing or lod (more techniques in step 7)")
+    ap.add_argument("--lod-dist", type=float, default=LOD_DIST_M,
+                    help="LOD near/far distance to a hazard edge, m (D19; spares 5/10/20, D28)")
+    ap.add_argument("--lod-margin", type=float, default=LOD_GPS_MARGIN_M,
+                    help="extra GPS margin before sensors go low, m (decision 7.9 B)")
     ap.add_argument("--accel", type=float, default=None,
                     help="braking / speeding-up / cornering limit, m/s^2 "
                          "(default 2 for baseline, 4 for racing)")
