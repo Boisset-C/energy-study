@@ -1,0 +1,6 @@
+mrcpp_public/
+.venv/
+__pycache__/
+.DS_Store
+drone/data/flights.csv
+.vscode/

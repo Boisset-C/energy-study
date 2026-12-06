@@ -1,0 +1,4 @@
+path,waypoints,length_m,his_length_m,diff_pct,length_check,turns,turns_90,turns_180,turns_other,longest_leg_m,shortest_leg_m,starts_home,ends_home,duplicates_removed,min_clear_boundary_m,min_clear_nfz_m,violations
+1,44,4732.17,,,n/a,42,25,11,6,449.49,0.10,True,True,11,10.00,10.00,0
+2,44,4613.50,,,n/a,42,25,10,7,570.13,0.10,True,True,11,7.34,-33.63,351
+3,38,7543.05,,,n/a,33,21,8,4,512.21,0.10,True,True,2,-0.00,5.86,1
