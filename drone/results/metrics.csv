@@ -2,3 +2,5 @@ log_file,area,path,technique,seed,coverage_planned_pct,coverage_flown_pct,min_cl
 rect_path1_baseline_seed1.csv,rect,1,baseline,1,27.0775,26.28,7.5587,False,0.687,1.5355,2.06,3450,,,,True,,,True
 rect_path1_racing-a4_seed1.csv,rect,1,racing-a4,1,27.0775,26.2535,7.1503,False,0.6418,1.4809,1.8742,3311,rect_path1_baseline_seed1.csv,-0.3101,-0.0064,True,True,True,True
 rect_path1_lod_seed1.csv,rect,1,lod,1,27.0775,26.5637,6.9844,False,0.6751,1.4873,1.9087,3582,rect_path1_baseline_seed1.csv,0.0,0.0,True,True,True,True
+rect_path1_sleep_seed1.csv,rect,1,sleep,1,27.0775,25.7577,6.9844,False,0.6751,1.4873,1.9087,3582,rect_path1_baseline_seed1.csv,-0.806,0.0,True,True,True,True
+rect_path1_allon_seed1.csv,rect,1,allon,1,27.0775,25.8463,7.1503,False,0.6418,1.4809,1.8742,3311,rect_path1_baseline_seed1.csv,-0.7174,-0.0064,True,True,True,True

@@ -47,6 +47,8 @@ USAGE (CoppeliaSim open with drone/scenes/<area>.ttt, simulation stopped)
     python fly_m100.py --area rect --path 1 --technique racing --accel 3  # spare
     python fly_m100.py --area rect --path 1 --technique lod
     python fly_m100.py --area rect --path 1 --technique lod --lod-dist 20  # spare (D28)
+    python fly_m100.py --area rect --path 1 --technique sleep
+    python fly_m100.py --area rect --path 1 --technique allon
 
 TECHNIQUES (build step 7)
     baseline : D9 profile, 2 m/s^2 braking / speeding up / cornering.
@@ -65,6 +67,19 @@ TECHNIQUES (build step 7)
                Takeoff, hover and landing always near. System-level technique
                (Jaiem): same trajectory as baseline (2 m/s^2).
                Guidance per-sensor power-off is a FLAGGED assumption (D19).
+    sleep    : D21 + decision 7.10 A. X3 camera (11 -> 9 W) and the Manifold
+               image-processing task (1 W -> 0) sleep outside the mapping
+               lanes. Lanes = legs at least SLEEP_LANE_FRAC of the longest
+               leg (from the mission plan the drone carries). Awake while
+               the planned route is within SLEEP_LANE_TOL_M of a lane, woken
+               SLEEP_WAKE_LEAD_S early; a gap shorter than --min-sleep
+               (default 2 s, batch-then-sleep rule) stays awake. Switching
+               follows the mission timeline (path clock), not GPS: the
+               camera is payload, not safety. Takeoff, hover, landing asleep.
+               System-level technique (Jaiem): same trajectory as baseline.
+    allon    : decision 7.12 A. racing (4 m/s^2) + lod + sleep in one flight.
+               Device settings stack per step (LOD sensors/Manifold idle +
+               camera asleep); sleep windows come from the racing timeline.
     Energy now includes the thrust factor (energy_m100.py, decision 7.3 C):
     the drone's true horizontal acceleration is passed in every step, so
     braking, speeding up and cornering cost extra thrust, baseline included.
@@ -88,7 +103,7 @@ sys.path.insert(0, HERE)
 from energy_m100 import M100, EnergyModel, State  # noqa: E402
 # Same hazard geometry as the quality scoring (step 6), so LOD and the
 # clearance metric measure "edge" identically.
-from metrics_m100 import read_xy, signed_clearance  # noqa: E402
+from metrics_m100 import read_xy, signed_clearance, dist_point_segment  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +188,18 @@ LOD_LOOKAHEAD_S = 0.5        # wake delay assumed in D19 -> predict this far ahe
 LOD_GPS_MARGIN_M = 2.5
 LOD_FAR_DEVICES = dict(guidance_on=2, camera_awake=True, lod_far=True)
 
+# --- Sleeping (D21, decision 7.10 A) ----------------------------------------
+SLEEP_LANE_FRAC = 0.8        # a leg is a mapping lane if >= 80% of the longest leg
+SLEEP_LANE_TOL_M = 1.0       # route counts as "on a lane" within this of the lane line
+SLEEP_WAKE_LEAD_S = 0.5      # wake this long before the route enters a lane
+MIN_SLEEP_S = 2.0            # batch-then-sleep: shorter gaps stay awake
+
+# --- All-on (decision 7.12 A) -------------------------------------------------
+ALLON_ACCEL_MPS2 = 4.0       # racing setting used in the combined run
+_LOADS = State().manifold_load
+SLEEP_DEVICES = dict(guidance_on=5, camera_awake=False, lod_far=False,
+                     manifold_load={**_LOADS, "image_processing": 0.0})
+
 # --- Visual only --------------------------------------------------------------
 QUAD_VIS_Z_OFFSET_M = 0.3   # model origin sits 0.3 m above its feet (step 4)
 
@@ -206,6 +233,39 @@ def read_hazards(paths_dir, area):
         nfzs.append(read_xy(os.path.join(paths_dir, f"{area}_nfz_{k}.csv")))
         k += 1
     return field, nfzs
+
+
+def awake_windows(ref, wps, min_sleep_s):
+    """Path-clock intervals (t0, t1) when the camera is awake (sleep technique).
+
+    Awake while the planned route is within SLEEP_LANE_TOL_M of a mapping
+    lane, starting SLEEP_WAKE_LEAD_S early; gaps between lanes shorter than
+    min_sleep_s are merged (stay awake). Before the first and after the last
+    lane the camera sleeps (those gaps join takeoff / landing).
+    """
+    legs = [(wps[i], wps[i + 1]) for i in range(len(wps) - 1)]
+    lens = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in legs]
+    lanes = [lg for lg, L in zip(legs, lens) if L >= SLEEP_LANE_FRAC * max(lens)]
+    on = [min(dist_point_segment(p, a, b) for a, b in lanes) <= SLEEP_LANE_TOL_M
+          for p in ref["p"]]
+    win, start = [], None
+    for t, o in zip(ref["t"], on):
+        if o and start is None:
+            start = t
+        elif not o and start is not None:
+            win.append([start, t])
+            start = None
+    if start is not None:
+        win.append([start, ref["t"][-1]])
+    for w_ in win:
+        w_[0] = max(0.0, w_[0] - SLEEP_WAKE_LEAD_S)
+    merged = []
+    for w_ in win:
+        if merged and w_[0] - merged[-1][1] < min_sleep_s:
+            merged[-1][1] = max(merged[-1][1], w_[1])
+        else:
+            merged.append(w_)
+    return merged, len(lanes)
 
 
 def read_path(paths_dir, area, n):
@@ -707,7 +767,7 @@ LOG_COLUMNS = [
     "pitch_deg", "roll_deg", "yaw_deg",
     "track_err_gps_m", "track_err_true_m",
     "p_propulsion_w", "p_turns_w", "p_manifold_w", "p_guidance_w", "p_camera_w",
-    "p_total_w", "e_total_wh", "lod_far", "edge_dist_gps_m",
+    "p_total_w", "e_total_wh", "lod_far", "edge_dist_gps_m", "camera_awake",
     "caps_tilt", "caps_climb", "caps_descent", "caps_speed", "events",
 ]
 SEGMENTS = ("takeoff", "path", "hover", "landing")
@@ -733,10 +793,17 @@ def fly(args):
     gps = [GpsAxisError(rng, args.gps_sigma), GpsAxisError(rng, args.gps_sigma),
            GpsAxisError(rng, GPS_SIGMA_Z_M)]
 
-    lod_on = args.technique == "lod"
+    lod_on = args.technique in ("lod", "allon")
     field, nfzs = read_hazards(args.paths_dir, area) if lod_on else (None, None)
     lod = {"far_s": 0.0, "switches": 0, "prev_far": False,
            "min_true_clear_far": float("inf")}
+
+    sleep_on = args.technique in ("sleep", "allon")
+    if sleep_on:
+        wins, n_lanes = awake_windows(ref, wps, args.min_sleep)
+        print(f"  sleep: {n_lanes} mapping lanes, {len(wins)} awake windows on the path "
+              f"(min sleep {args.min_sleep:g} s, wake {SLEEP_WAKE_LEAD_S:g} s early)")
+    slp = {"asleep_s": 0.0, "path_asleep_s": 0.0, "switches": 0, "prev_awake": False}
 
     quad = Quad()
     total = EnergyModel(M100)
@@ -744,10 +811,15 @@ def fly(args):
 
     os.makedirs(args.results_dir, exist_ok=True)
     tech_tag = args.technique
-    if args.technique == "racing" or args.accel != A_LONG_MPS2:
+    if args.technique == "allon":
+        if args.accel != ALLON_ACCEL_MPS2:
+            tech_tag += f"-a{args.accel:g}"      # plain "allon" = racing at 4
+    elif args.technique == "racing" or args.accel != A_LONG_MPS2:
         tech_tag += f"-a{args.accel:g}"          # e.g. racing-a4
     if lod_on and args.lod_dist != LOD_DIST_M:
         tech_tag += f"-d{args.lod_dist:g}"       # e.g. lod-d20 (D28 spare)
+    if sleep_on and args.min_sleep != MIN_SLEEP_S:
+        tech_tag += f"-s{args.min_sleep:g}"      # e.g. sleep-s5
     if lod_on and args.lod_margin != LOD_GPS_MARGIN_M:
         tech_tag += f"-m{args.lod_margin:g}"     # e.g. lod-m0 (no GPS margin)
     tag = f"{area}_path{args.path}_{tech_tag}_seed{args.seed}"
@@ -890,6 +962,25 @@ def fly(args):
                         lod["min_true_clear_far"],
                         signed_clearance((quad.x, quad.y), field, nfzs))
             devices = LOD_FAR_DEVICES if far else BASELINE_DEVICES
+            # --- Sleeping: camera by mission timeline (D21, 7.10 A) ----------
+            cam_awake = True
+            if sleep_on:
+                cam_awake = (segment == "path"
+                             and any(a <= path_tau <= b for a, b in wins))
+                if segment == "path" and cam_awake != slp["prev_awake"]:
+                    slp["switches"] += 1
+                    events.append("cam_wake" if cam_awake else "cam_sleep")
+                slp["prev_awake"] = cam_awake
+                if not cam_awake:
+                    # Stack on top of LOD's choice (all-on): keep its
+                    # Guidance count / Manifold idle, add camera asleep and
+                    # image task off. LOD far already idles the Manifold, so
+                    # the 1 W image task is not counted twice.
+                    devices = {**devices, "camera_awake": False,
+                               "manifold_load": SLEEP_DEVICES["manifold_load"]}
+                    slp["asleep_s"] += DT_S
+                    if segment == "path":
+                        slp["path_asleep_s"] += DT_S
             st = State(phase=phase, speed_mps=speed, accel_mps2=accel, **devices)
             pw = total.step(DT_S, st)
             seg_models[segment].step(DT_S, st)
@@ -920,6 +1011,7 @@ def fly(args):
                 f"{pw['guidance']:.2f}", f"{pw['camera']:.2f}",
                 f"{sum(pw.values()):.2f}", f"{e_wh:.4f}",
                 int(far), "" if math.isnan(edge_gps) else f"{edge_gps:.3f}",
+                int(cam_awake),
                 quad.caps["tilt"], quad.caps["climb"], quad.caps["descent"],
                 quad.caps["speed"], ";".join(events),
             ])
@@ -989,6 +1081,10 @@ def fly(args):
               + ("n/a (never far)" if mcf == float('inf') else f"{mcf:.2f} m"))
         checks.append((f"LOD early wake: true distance to edge while far >= "
                        f"{args.lod_dist:g} m", mcf >= args.lod_dist))
+    if sleep_on:
+        print(f"Sleep: camera asleep {slp['asleep_s']:.1f} s of {t:.1f} s flight "
+              f"({slp['path_asleep_s']:.1f} s on the path), {slp['switches']} switches on the path "
+              f"(coverage while asleep is not counted by metrics_m100.py)")
     if area == "rect":
         avg = HIS_RECT_FLEET_WH / 3.0
         ratio = path_prop_wh / avg
@@ -1021,6 +1117,10 @@ def fly(args):
         "yaw_limited_steps": quad.yaw_limited_steps,
         "lod_dist_m": args.lod_dist if lod_on else "",
         "lod_margin_m": args.lod_margin if lod_on else "",
+        "min_sleep_s": args.min_sleep if sleep_on else "",
+        "cam_asleep_s": round(slp["asleep_s"], 2) if sleep_on else "",
+        "cam_path_asleep_s": round(slp["path_asleep_s"], 2) if sleep_on else "",
+        "cam_switches": slp["switches"] if sleep_on else "",
         "lod_far_s": round(lod["far_s"], 2) if lod_on else "",
         "lod_switches": lod["switches"] if lod_on else "",
         "lod_min_true_clear_far_m": (round(lod["min_true_clear_far"], 3)
@@ -1054,8 +1154,11 @@ def main():
     ap.add_argument("--alt", type=float, default=None, help="override path altitude, m (D11)")
     ap.add_argument("--gps-sigma", type=float, default=GPS_SIGMA_M,
                     help="GPS error spread per axis, m (decision 5.8)")
-    ap.add_argument("--technique", default="baseline", choices=["baseline", "racing", "lod"],
-                    help="baseline, racing or lod (more techniques in step 7)")
+    ap.add_argument("--technique", default="baseline", choices=["baseline", "racing", "lod", "sleep", "allon"],
+                    help="baseline, racing, lod, sleep (final drone set, decision 7.11) "
+                         "or allon = all three together (decision 7.12)")
+    ap.add_argument("--min-sleep", type=float, default=MIN_SLEEP_S,
+                    help="sleep technique: shortest gap worth sleeping, s (D21)")
     ap.add_argument("--lod-dist", type=float, default=LOD_DIST_M,
                     help="LOD near/far distance to a hazard edge, m (D19; spares 5/10/20, D28)")
     ap.add_argument("--lod-margin", type=float, default=LOD_GPS_MARGIN_M,
@@ -1069,7 +1172,7 @@ def main():
     ap.add_argument("--results-dir", default=os.path.join(HERE, "results"))
     args = ap.parse_args()
     if args.accel is None:
-        args.accel = 4.0 if args.technique == "racing" else A_LONG_MPS2
+        args.accel = 4.0 if args.technique in ("racing", "allon") else A_LONG_MPS2
     a_tilt_max = G_MPS2 * math.tan(MAX_TILT_RAD)       # ~6.87 m/s^2 at 35 deg
     if not 0 < args.accel < a_tilt_max:
         sys.exit(f"--accel must be in (0, {a_tilt_max:.2f}) m/s^2 (DJI 35 deg tilt)")

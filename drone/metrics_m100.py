@@ -12,6 +12,10 @@ WHAT THIS SCRIPT DOES
        passed within half a lane width of it (Rect 8 m lanes -> 4 m,
        wetland 10 m lanes -> 5 m). This is the rule the planner used to
        space the lanes.
+       Only steps with the camera AWAKE count (log column camera_awake,
+       sleeping technique D21 / decision 7.10 A): ground flown over with the
+       camera asleep is not imaged. Logs without the column (older runs)
+       count as always awake; baseline, racing and LOD never sleep.
        Also reported: "planned coverage" = the same rule applied to the
        planned route itself. The planner keeps a buffer from the edge, so
        the plan does not reach 100% either; the flown figure should be
@@ -217,6 +221,9 @@ def score(log_fn, area, path_n, paths_dir, grid_cache):
     rows = read_log(log_fn)
 
     path_pts = [(float(r["x_m"]), float(r["y_m"])) for r in rows if r["segment"] == "path"]
+    # Coverage only from camera-awake steps (missing column = awake).
+    cam_pts = [(float(r["x_m"]), float(r["y_m"])) for r in rows
+               if r["segment"] == "path" and r.get("camera_awake", "1") != "0"]
     air_pts = [(float(r["x_m"]), float(r["y_m"])) for r in rows
                if float(r["z_m"]) > AIRBORNE_Z_M]
     if not path_pts:
@@ -229,7 +236,7 @@ def score(log_fn, area, path_n, paths_dir, grid_cache):
     grid = grid_cache[area]
     r = LANE_WIDTH_M[area] / 2.0
     cov_plan = grid.cover(sample_polyline(plan, PLAN_SAMPLE_M), r)
-    cov_flown = grid.cover(path_pts, r)
+    cov_flown = grid.cover(cam_pts, r) if cam_pts else 0.0
 
     # Clearance over the whole airborne flight.
     min_clear = min(signed_clearance(p, field, nfzs) for p in air_pts)
